@@ -81,6 +81,63 @@ func TestResumeAccept(t *testing.T) {
 	}
 }
 
+// A sender that stops reading acks must not be able to stall the download.
+func TestAckerDoesNotBlockOnPeerThatStopsReading(t *testing.T) {
+	c1, c2 := net.Pipe() // c2 never reads: a write blocks until its deadline
+	defer c1.Close()
+	defer c2.Close()
+
+	a := &acker{conn: c1}
+	start := time.Now()
+	a.send(1<<20, true)
+	if d := time.Since(start); d > 2*ackWrite {
+		t.Fatalf("ack blocked %v; want the write deadline to cut it off at %v", d, ackWrite)
+	}
+
+	start = time.Now()
+	a.send(2<<20, true)
+	if d := time.Since(start); d > ackWrite/2 {
+		t.Errorf("retried an undeliverable ack (%v) instead of pausing for %v", d, ackPause)
+	}
+}
+
+func TestAckerThrottle(t *testing.T) {
+	c := &countingConn{}
+	a := &acker{conn: c}
+	clk := time.Unix(1_000_000, 0)
+	a.clock = func() time.Time { return clk }
+
+	for i := int64(1); i <= 500; i++ { // 500 reads in the same instant
+		a.send(i*1024, false)
+	}
+	if c.writes != 1 {
+		t.Errorf("writes = %d after 500 reads within %v, want 1", c.writes, ackEvery)
+	}
+	clk = clk.Add(ackEvery)
+	a.send(600<<10, false)
+	if c.writes != 2 {
+		t.Errorf("writes = %d after %v, want 2", c.writes, ackEvery)
+	}
+	clk = clk.Add(time.Millisecond)
+	a.send(600<<10+ackBytes, false) // the byte threshold alone is enough
+	if c.writes != 3 {
+		t.Errorf("writes = %d after %d more bytes, want 3", c.writes, ackBytes)
+	}
+	a.send(600<<10+ackBytes+1, true) // force ignores both thresholds
+	if c.writes != 4 {
+		t.Errorf("writes = %d after a forced ack, want 4", c.writes)
+	}
+}
+
+// countingConn counts ack writes; only Write and SetWriteDeadline are reached.
+type countingConn struct {
+	net.Conn
+	writes int
+}
+
+func (c *countingConn) Write(p []byte) (int, error)      { c.writes++; return len(p), nil }
+func (c *countingConn) SetWriteDeadline(time.Time) error { return nil }
+
 // sender serves data[from:] once and reports the last ack it read.
 func sender(t *testing.T, data []byte, from int64, stall bool) (Offer, chan uint32) {
 	t.Helper()

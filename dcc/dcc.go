@@ -120,6 +120,55 @@ func PartSize(dir string, o Offer) int64 {
 	return st.Size()
 }
 
+// Ack policy. A receiver acknowledges progress in the same socket the data
+// arrives on, so a sender that stops reading those acks shuts our write side;
+// because Download acks from its read loop, that used to stop the data too: a
+// stalled peer held 91 KB of unsent acks (22 805 of them, one per 64 KB read)
+// and the transfer fell back to one 64 KB read per stall window. Acks are
+// best effort, so they get a short write deadline of their own and are dropped
+// rather than retried.
+const (
+	ackEvery = 250 * time.Millisecond // at most 4 acks/s; one per read was 1200/s
+	ackBytes = 1 << 20                // ...or one per MiB, to bound the lag on fast links
+	ackWrite = 100 * time.Millisecond // a 4-byte write is instant unless the peer window is shut
+	ackPause = 30 * time.Second       // after a timeout, acks go nowhere: keep reading
+)
+
+// acker sends DCC progress acks without ever parking the read loop for longer
+// than ackWrite.
+type acker struct {
+	conn  net.Conn
+	buf   [4]byte
+	clock func() time.Time // time.Now; replaced in tests
+	last  time.Time        // when the last ack went out
+	at    int64            // got at that ack
+	skip  time.Time        // no ack before this: the peer is not draining them
+}
+
+// send acks the absolute position got, subject to the throttle. force ignores
+// the throttle so the final ack always goes out.
+func (a *acker) send(got int64, force bool) {
+	now := a.clock
+	if now == nil {
+		now = time.Now
+	}
+	t := now()
+	if t.Before(a.skip) {
+		return
+	}
+	if !force && t.Sub(a.last) < ackEvery && got-a.at < ackBytes {
+		return
+	}
+	// ponytail: 32-bit acks wrap past 4 GiB; that is the convention bots expect.
+	binary.BigEndian.PutUint32(a.buf[:], uint32(got))
+	a.last, a.at = t, got
+	a.conn.SetWriteDeadline(t.Add(ackWrite))
+	if _, err := a.conn.Write(a.buf[:]); err != nil {
+		a.skip = t.Add(ackPause)
+	}
+	a.conn.SetWriteDeadline(time.Time{}) // Download sets the read deadline before each Read
+}
+
 // Download connects to the sender and writes the file into dir, starting at
 // offset (0, or the position the sender ACCEPTed). Data lands in "<name>.part"
 // and is renamed on completion; the final path is returned. The transfer fails
@@ -150,7 +199,7 @@ func Download(ctx context.Context, o Offer, dir string, offset int64, stall time
 
 	got := offset
 	buf := make([]byte, 64<<10)
-	ack := make([]byte, 4)
+	ack := &acker{conn: conn}
 	for o.Size == 0 || got < o.Size {
 		conn.SetDeadline(time.Now().Add(stall))
 		n, rerr := conn.Read(buf)
@@ -162,9 +211,7 @@ func Download(ctx context.Context, o Offer, dir string, offset int64, stall time
 				return "", err
 			}
 			got += int64(n)
-			// ponytail: 32-bit acks wrap past 4 GiB; that is the convention bots expect.
-			binary.BigEndian.PutUint32(ack, uint32(got))
-			conn.Write(ack) // best effort: many senders ignore acks
+			ack.send(got, false)
 			if progress != nil {
 				progress(got)
 			}
@@ -178,6 +225,9 @@ func Download(ctx context.Context, o Offer, dir string, offset int64, stall time
 			}
 			return "", fmt.Errorf("dcc: %d/%d bytes: %w", got, o.Size, rerr)
 		}
+	}
+	if got > offset {
+		ack.send(got, true) // final ack: bots use it to confirm the transfer is complete
 	}
 	if err := f.Close(); err != nil {
 		return "", err
